@@ -303,4 +303,4 @@ except OSError:
     pass
 
 pygame.quit()
-sys.exit()
+sys.exit() # пенис

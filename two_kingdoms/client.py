@@ -557,9 +557,10 @@ def handle_action(action, payload):
 connect()
 threading.Thread(target=recv_loop, daemon=True).start()
 
+pending_clicks = []
+
 while running:
     clock.tick(60)
-    ui_hits.clear()
 
     for e in pygame.event.get():
         if e.type == pygame.QUIT:
@@ -585,45 +586,11 @@ while running:
                         room_name_input += e.unicode
 
         elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
-            mx, my = e.pos
-            # 1. Проверяем ui_hits (последний добавленный = верхний)
-            hit = None
-            for rect, action, payload in reversed(ui_hits):
-                if rect.collidepoint(mx, my):
-                    hit = (action, payload)
-                    break
-            if hit:
-                handle_action(*hit)
-                continue
-
-            # 2. Особые клики сцены
-            if scene == "menu":
-                if pygame.Rect(W // 2 - 160, 210, 320, 40).collidepoint(mx, my):
-                    input_active = "name"
-                    input_text = my_name
-                elif pygame.Rect(W // 2 - 160, 310, 320, 40).collidepoint(mx, my):
-                    input_active = "room_name"
-            elif scene == "game" and game_state and game_state.get("phase") == "PLANNING":
-                # клик по объекту карты
-                clicked_name = None
-                for name, (x, y) in MAP_POS.items():
-                    t = next((tt for tt in game_state.get("territories", [])
-                              if tt["name"] == name), None)
-                    if not t:
-                        continue
-                    r = int(TerrainType(t["type"]).radius_units * RADIUS_UNIT)
-                    if (mx - x) ** 2 + (my - y) ** 2 <= r * r:
-                        clicked_name = name
-                        break
-                if clicked_name:
-                    if selected_commander:
-                        # назначаем/переназначаем цель
-                        planned_moves[selected_commander] = clicked_name
-                        selected_commander = None
-                    else:
-                        selected_territory = clicked_name
+            # Просто складываем клики — обработаем после отрисовки
+            pending_clicks.append(e.pos)
 
     # ====== РИСОВАНИЕ ======
+    ui_hits.clear()
     screen.fill((30, 40, 50))
     if scene == "menu":
         draw_menu()
@@ -639,6 +606,45 @@ while running:
         draw_game_over()
 
     pygame.display.flip()
+
+    # ====== ОБРАБОТКА КЛИКОВ ======
+    for pos in pending_clicks:
+        mx, my = pos
+        hit = None
+        for rect, action, payload in reversed(ui_hits):
+            if rect.collidepoint(mx, my):
+                hit = (action, payload)
+                break
+        if hit:
+            handle_action(*hit)
+            continue
+
+        # Особые клики сцены (поля ввода, карта)
+        if scene == "menu":
+            if pygame.Rect(W // 2 - 160, 210, 320, 40).collidepoint(mx, my):
+                input_active = "name"
+                input_text = my_name
+            elif pygame.Rect(W // 2 - 160, 310, 320, 40).collidepoint(mx, my):
+                input_active = "room_name"
+        elif scene == "game" and game_state and game_state.get("phase") == "PLANNING":
+            clicked_name = None
+            for name, (x, y) in MAP_POS.items():
+                t = next((tt for tt in game_state.get("territories", [])
+                          if tt["name"] == name), None)
+                if not t:
+                    continue
+                r = int(TerrainType(t["type"]).radius_units * RADIUS_UNIT)
+                if (mx - x) ** 2 + (my - y) ** 2 <= r * r:
+                    clicked_name = name
+                    break
+            if clicked_name:
+                if selected_commander:
+                    planned_moves[selected_commander] = clicked_name
+                    selected_commander = None
+                else:
+                    selected_territory = clicked_name
+
+    pending_clicks.clear()
 
 try:
     send({"type": "LEAVE"})

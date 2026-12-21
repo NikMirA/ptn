@@ -1,6 +1,8 @@
 """
 client.py — PyGame-клиент «Два Королевства» (LAN-версия)
-Исправленная отрисовка, зум/драг, окно просмотра командиров в игре.
+- Карта с кликабельными своими объектами и командирами под ними
+- Вражеские командиры скрыты, вражеские объекты некликабельны
+- История боёв, просмотр командиров, зум/драг
 """
 
 import socket
@@ -75,7 +77,6 @@ MAP_POS = {
 }
 RADIUS_UNIT = 22
 
-# Камера
 cam_x, cam_y = 0.0, 0.0
 cam_zoom = 1.0
 MIN_ZOOM, MAX_ZOOM = 0.4, 2.2
@@ -87,13 +88,17 @@ selected_territory = None
 selected_commander = None
 planned_moves = {}
 planned_recruits = {}
+planned_transfers = {}       # {"cmd:Имя": amount, ...}
 recruit_amount = 10
 ui_hits = []
 pending_clicks = []
 chat_log = []
 waiting_opponent = False
-show_commanders = False     # окно просмотра командиров в игре
+show_commanders = False
+show_battle_history = False
+battle_history = []          # накопленные логи боёв
 terr_debug_printed = False
+commander_under_rects = {}   # имя командира -> Rect под объектом
 
 
 # ----------------------------------------------------------------------
@@ -118,7 +123,8 @@ def push_chat(text):
 
 
 def recv_loop():
-    global my_id, room_list, lobby_state, game_state, scene, game_over_info, waiting_opponent, terr_debug_printed
+    global my_id, room_list, lobby_state, game_state, scene
+    global game_over_info, waiting_opponent, terr_debug_printed, battle_history
     buf = b""
     while running:
         try:
@@ -162,6 +168,7 @@ def recv_loop():
                         waiting_opponent = False
                         planned_moves.clear()
                         planned_recruits.clear()
+                        planned_transfers.clear()
             elif t == "ROUND_RESULT":
                 waiting_opponent = False
                 push_chat(f"Раунд {msg.get('round')} завершён.")
@@ -169,6 +176,7 @@ def recv_loop():
                     push_chat(b)
                 planned_moves.clear()
                 planned_recruits.clear()
+                planned_transfers.clear()
             elif t == "GAME_OVER":
                 game_over_info = {"winner": msg.get("winner"), "reason": msg.get("reason", "")}
                 scene = "game_over"
@@ -188,7 +196,7 @@ def screen_to_world(sx, sy):
 
 
 # ----------------------------------------------------------------------
-#  UI
+#  УТИЛИТЫ UI
 # ----------------------------------------------------------------------
 def draw_button(rect, text, base=(50, 90, 140), hover=(70, 130, 180),
                 text_color=(255, 255, 255), f=None, disabled=False,
@@ -228,34 +236,21 @@ def wrap_text(text, f, max_w):
     return lines
 
 
-def resolve_territory_name(name: str, t: dict, my_id: str = None):
-    """
-    Сопоставляет имя территории с ключом MAP_POS.
-    Сервер может присылать суффикс в виде ID игрока (_08acb558),
-    поэтому отрезаем всё после '_' и определяем сторону:
-      - если владелец == my_id → суффикс '_1' (наша сторона)
-      - иначе → '_2' (сторона противника)
-    """
+def resolve_territory_name(name: str, t: dict, my_id=None):
+    """Сопоставляет имя территории с ключом MAP_POS."""
     if name in MAP_POS:
         return name
-
     base = name.split("_")[0]
-
     owner = t.get("owner_id")
-    # 1) Пытаемся по owner_id как стороне (1/2)
     if owner in (1, 2):
         cand = f"{base}_{owner}"
         if cand in MAP_POS:
             return cand
-
-    # 2) По my_id: если это наш объект — сторона 1, иначе 2
     if my_id is not None:
         side = "1" if owner == my_id else "2"
         cand = f"{base}_{side}"
         if cand in MAP_POS:
             return cand
-
-    # 3) Фолбэк — просто _1 / _2
     for suffix in ("_1", "_2"):
         cand = f"{base}{suffix}"
         if cand in MAP_POS:
@@ -343,7 +338,6 @@ def draw_pick_commanders():
                          card, border_radius=8)
         stats = COMMANDERS[ct]
         draw_text(stats.name, (x + 10, y + 6), (255, 255, 255), font_md)
-        # описание способности (в 2-3 строки)
         lines = wrap_text(stats.description, font_sm, CMD_CARD_W - 20)[:3]
         for li, ln in enumerate(lines):
             draw_text(ln, (x + 10, y + 30 + li * 16), (200, 200, 200), font_sm)
@@ -358,18 +352,14 @@ def draw_pick_commanders():
 
 
 def draw_commanders_overlay():
-    """Окно просмотра командиров в игре."""
     if not game_state:
         return
     me = next((p for p in game_state["players"] if p["id"] == my_id), None)
     if not me:
         return
-
-    # полупрозрачный фон
     overlay = pygame.Surface((W, H), pygame.SRCALPHA)
     overlay.fill((0, 0, 0, 180))
     screen.blit(overlay, (0, 0))
-
     box = pygame.Rect(200, 80, W - 400, H - 160)
     pygame.draw.rect(screen, (35, 40, 60), box, border_radius=12)
     pygame.draw.rect(screen, (90, 100, 140), box, 2, border_radius=12)
@@ -396,7 +386,36 @@ def draw_commanders_overlay():
                 "Закрыть", action="close_commanders")
 
 
+def draw_battle_history_overlay():
+    overlay = pygame.Surface((W, H), pygame.SRCALPHA)
+    overlay.fill((0, 0, 0, 200))
+    screen.blit(overlay, (0, 0))
+    box = pygame.Rect(150, 60, W - 300, H - 120)
+    pygame.draw.rect(screen, (30, 35, 55), box, border_radius=12)
+    pygame.draw.rect(screen, (90, 100, 140), box, 2, border_radius=12)
+    draw_text("История боёв", (box.x + 20, box.y + 15), (255, 255, 255), font_lg)
+
+    y = box.y + 60
+    logs = game_state.get("battle_logs", []) if game_state else []
+    for rep in reversed(logs[-10:]):
+        desc = rep.get("description", "")
+        for ln in wrap_text(desc, font_sm, box.w - 40):
+            draw_text(ln, (box.x + 20, y), (255, 220, 160), font_sm)
+            y += 18
+            if y > box.y + box.h - 60:
+                break
+        y += 8
+        if y > box.y + box.h - 60:
+            break
+
+    draw_button(pygame.Rect(box.x + box.w - 160, box.y + box.h - 50, 140, 36),
+                "Закрыть", action="close_history")
+
+
 def draw_game():
+    global commander_under_rects
+    commander_under_rects = {}
+
     if not game_state:
         return
 
@@ -419,47 +438,56 @@ def draw_game():
 
     # --- Объекты ---
     for name, t in terr_by_name.items():
+        key = resolve_territory_name(name, t, my_id)
+        if key is None:
+            continue
+        wx, wy = MAP_POS[key]
+        sx, sy = world_to_screen(wx, wy)
         try:
-            key = resolve_territory_name(name, t, my_id)
-            if key is None:
-                print(f"[WARN] TERR not in MAP_POS: '{name}', owner={t.get('owner_id')}, type={t.get('type')}")
-                continue
-            wx, wy = MAP_POS[key]
-            sx, sy = world_to_screen(wx, wy)
-            ttype_str = str(t["type"]).lower()
-            try:
-                ttype = TerrainType(ttype_str)
-            except Exception:
-                ttype = TerrainType.VILLAGE
-            r = max(12, int(ttype.radius_units * RADIUS_UNIT * cam_zoom))
-            owner = t["owner_id"]
-            if owner == my_id:
-                color = (220, 40, 40)
-            elif owner is None:
-                color = (140, 140, 140)
-            else:
-                color = (40, 70, 220)
+            ttype = TerrainType(str(t["type"]).lower())
+        except Exception:
+            ttype = TerrainType.VILLAGE
+        r = max(12, int(ttype.radius_units * RADIUS_UNIT * cam_zoom))
+        owner = t["owner_id"]
+        if owner == my_id:
+            color = (220, 40, 40)
+        elif owner is None:
+            color = (140, 140, 140)
+        else:
+            color = (40, 70, 220)
 
-            if key == selected_territory:
-                pygame.draw.circle(screen, (255, 255, 0), (sx, sy), r + 5, 3)
+        if key == selected_territory:
+            pygame.draw.circle(screen, (255, 255, 0), (sx, sy), r + 5, 3)
 
-            if selected_commander and me:
-                cmd = next((c for c in me["commanders"] if c["name"] == selected_commander), None)
-                if cmd and cmd["location"] in MAP_POS:
-                    if key in game_state.get("connections", {}).get(cmd["location"], []):
-                        pygame.draw.circle(screen, (100, 220, 255), (sx, sy), r + 8, 2)
+        # подсветка соседних объектов, куда может пойти выбранный командир
+        if selected_commander and me:
+            cmd = next((c for c in me["commanders"] if c["name"] == selected_commander), None)
+            if cmd and cmd["location"] in MAP_POS:
+                if key in game_state.get("connections", {}).get(cmd["location"], []):
+                    pygame.draw.circle(screen, (100, 220, 255), (sx, sy), r + 8, 2)
 
-            pygame.draw.circle(screen, color, (sx, sy), r)
-            pygame.draw.circle(screen, (255, 255, 255), (sx, sy), r, 2)
-            label = key.split("_")[0]
-            draw_text(label, (sx - 30, sy - r - 20), (255, 255, 255), font_sm)
-            if t.get("soldiers", 0) > 0:
-                draw_text(str(t["soldiers"]), (sx - 10, sy - 10), (255, 255, 255), font_md)
-            for i, c in enumerate(t.get("garrison", [])):
+        pygame.draw.circle(screen, color, (sx, sy), r)
+        pygame.draw.circle(screen, (255, 255, 255), (sx, sy), r, 2)
+        label = key.split("_")[0]
+        draw_text(label, (sx - 30, sy - r - 20), (255, 255, 255), font_sm)
+        if t.get("soldiers", 0) > 0:
+            draw_text(str(t["soldiers"]), (sx - 10, sy - 10), (255, 255, 255), font_md)
+
+        # --- командиры под объектом (только свои) ---
+        if owner == my_id and t.get("garrison"):
+            cx = sx - 60
+            cy = sy + r + 6
+            for c in t["garrison"]:
+                rect = pygame.Rect(cx, cy, 140, 18)
+                if selected_commander == c["name"]:
+                    pygame.draw.rect(screen, (140, 130, 40), rect, border_radius=3)
+                else:
+                    pygame.draw.rect(screen, (45, 55, 85), rect, border_radius=3)
                 draw_text(f"{c['name']} ({c['soldiers']})",
-                          (sx - 60, sy + r + 4 + i * 16), (255, 255, 200), font_sm)
-        except Exception as ex:
-            print(f"[ERROR] draw territory {name}: {ex}")
+                          (rect.x + 4, rect.y + 1), (255, 255, 200), font_sm)
+                ui_hits.append((rect, "select_commander", c["name"]))
+                commander_under_rects[c["name"]] = rect
+                cy += 20
 
     # --- Предпросмотр перемещений ---
     if me:
@@ -497,11 +525,13 @@ def draw_game():
 
     draw_text(f"Раунд {game_state['round']}, фаза: {game_state['phase']}", (panel.x + 10, y), (255, 255, 180), font_sm); y += 24
 
-    # Кнопка просмотра командиров
-    draw_button(pygame.Rect(panel.x + 10, y, 160, 32), "Командиры",
+    draw_button(pygame.Rect(panel.x + 10, y, 150, 30), "Командиры",
                 base=(60, 90, 160), hover=(80, 120, 200), f=font_sm,
                 action="show_commanders")
-    y += 42
+    draw_button(pygame.Rect(panel.x + 170, y, 150, 30), "История",
+                base=(60, 90, 160), hover=(80, 120, 200), f=font_sm,
+                action="show_history")
+    y += 40
 
     if selected_territory and selected_territory in terr_by_name:
         t = terr_by_name[selected_territory]
@@ -520,8 +550,8 @@ def draw_game():
             draw_button(b_plus, "+", base=(90, 90, 70), f=font_sm, action="recruit_plus")
             y += 38
 
-        if t["garrison"]:
-            draw_text("Командиры:", (panel.x + 10, y), (220, 220, 220), font_sm); y += 22
+        if t.get("garrison"):
+            draw_text("Командиры (кликните для выбора):", (panel.x + 10, y), (220, 220, 220), font_sm); y += 22
             for c in t["garrison"]:
                 rect = pygame.Rect(panel.x + 10, y, 280, 26)
                 if selected_commander == c["name"]:
@@ -548,7 +578,7 @@ def draw_game():
     if logs:
         last = logs[-1]
         desc = last.get("description", "")
-        lines = wrap_text(desc, font_sm, 320)[:8]
+        lines = wrap_text(desc, font_sm, 320)[:6]
         for ln in lines:
             draw_text(ln, (panel.x + 10, y), (255, 220, 160), font_sm)
             y += 16
@@ -570,9 +600,10 @@ def draw_game():
         draw_text(msg[:44], (panel.x + 10, cy), (255, 220, 120), font_sm)
         cy += 18
 
-    # окно просмотра командиров поверх всего
     if show_commanders:
         draw_commanders_overlay()
+    if show_battle_history:
+        draw_battle_history_overlay()
 
 
 def draw_game_over():
@@ -598,7 +629,8 @@ def draw_game_over():
 def handle_action(action, payload):
     global scene, lobby_state, game_state, game_over_info
     global selected_territory, selected_commander, recruit_amount, my_name
-    global input_active, input_text, waiting_opponent, cmd_scroll, show_commanders
+    global input_active, input_text, waiting_opponent, cmd_scroll
+    global show_commanders, show_battle_history
 
     if action == "list_rooms":
         send({"type": "LIST_ROOMS"})
@@ -669,6 +701,7 @@ def handle_action(action, payload):
         send({"type": "END_PLAN"})
         planned_moves.clear()
         planned_recruits.clear()
+        planned_transfers.clear()
         selected_commander = None
         waiting_opponent = True
     elif action == "surrender":
@@ -677,6 +710,10 @@ def handle_action(action, payload):
         show_commanders = True
     elif action == "close_commanders":
         show_commanders = False
+    elif action == "show_history":
+        show_battle_history = True
+    elif action == "close_history":
+        show_battle_history = False
 
 
 # ----------------------------------------------------------------------
@@ -712,8 +749,11 @@ while running:
                         room_name_input += e.unicode
             elif scene == "game" and e.key == pygame.K_r:
                 cam_x, cam_y, cam_zoom = 0.0, 0.0, 1.0
-            elif scene == "game" and e.key == pygame.K_ESCAPE and show_commanders:
-                show_commanders = False
+            elif scene == "game" and e.key == pygame.K_ESCAPE:
+                if show_commanders:
+                    show_commanders = False
+                if show_battle_history:
+                    show_battle_history = False
 
         elif e.type == pygame.MOUSEBUTTONDOWN:
             if e.button == 1:
@@ -773,7 +813,8 @@ while running:
                 input_text = my_name
             elif pygame.Rect(W // 2 - 160, 310, 320, 40).collidepoint(mx, my):
                 input_active = "room_name"
-        elif scene == "game" and game_state and game_state.get("phase") == "PLANNING" and not show_commanders:
+        elif scene == "game" and game_state and game_state.get("phase") == "PLANNING" \
+                and not show_commanders and not show_battle_history:
             wx, wy = screen_to_world(mx, my)
             clicked_name = None
             terr_by_name = {t["name"]: t for t in game_state.get("territories", [])}
@@ -781,8 +822,11 @@ while running:
                 key = resolve_territory_name(name, t, my_id)
                 if key is None:
                     continue
+                # вражеские объекты некликабельны
+                if t.get("owner_id") is not None and t.get("owner_id") != my_id:
+                    continue
                 tx, ty = MAP_POS[key]
-                r_world = TerrainType(t["type"]).radius_units * RADIUS_UNIT
+                r_world = TerrainType(str(t["type"]).lower()).radius_units * RADIUS_UNIT
                 if (wx - tx) ** 2 + (wy - ty) ** 2 <= r_world ** 2:
                     clicked_name = key
                     break

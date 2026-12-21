@@ -7,11 +7,10 @@ import threading
 import json
 import time
 import uuid
-import random
 import logging
 
-from constants import CommanderType, GAME_CONFIG, TerrainType
-from models import Game, Player, GamePhase
+from constants import CommanderType, GAME_CONFIG
+from models import Game, GamePhase
 from game_engine import GameEngine
 
 logging.basicConfig(level=logging.INFO, format="[SERVER] %(message)s")
@@ -20,11 +19,8 @@ HOST = "0.0.0.0"
 PORT = 5555
 
 lock = threading.Lock()
-rooms = {}         # room_id -> dict {game: Game, host_id: str, started: bool, ...}
-connections = {}   # pid -> {conn, room_id, name, commander_choices, ready, plan_done}
-
-ALL_COMMANDER_TYPES = list(CommanderType)
-
+rooms = {}
+connections = {}
 
 # ----------------------------------------------------------------------
 #  УТИЛИТЫ
@@ -103,9 +99,12 @@ def broadcast_room(room_id):
         if game:
             state = serialize_game(game)
         else:
-            state = {"type": "LOBBY", "room_id": room_id,
-                     "host_id": room["host_id"],
-                     "players": room["players_info"]}
+            state = {
+                "type": "LOBBY",
+                "room_id": room_id,
+                "host_id": room["host_id"],
+                "players": room["players_info"],
+            }
         conns = [connections[pid]["conn"] for pid in room["members"] if pid in connections]
     for c in conns:
         send_line(c, state)
@@ -149,10 +148,15 @@ def process_msg(pid, msg):
         with lock:
             rid = uuid.uuid4().hex[:8]
             rooms[rid] = {
-                "id": rid, "name": room_name, "host_id": pid,
-                "members": [pid], "started": False, "game": None,
-                "players_info": [{"id": pid, "name": name,
-                                  "ready": False, "commanders": []}],
+                "id": rid,
+                "name": room_name,
+                "host_id": pid,
+                "members": [pid],
+                "started": False,
+                "game": None,
+                "players_info": [
+                    {"id": pid, "name": name, "ready": False, "commanders": []}
+                ],
             }
             connections[pid]["room_id"] = rid
             connections[pid]["name"] = name
@@ -181,7 +185,6 @@ def process_msg(pid, msg):
         leave_room(pid)
 
     elif t == "PICK_COMMANDERS":
-        # Клиент присылает список из 5 CommanderType.name
         picks = msg.get("commanders", [])
         if not room:
             return
@@ -212,25 +215,35 @@ def process_msg(pid, msg):
                 return
             if not all(len(p["commanders"]) == GAME_CONFIG["max_commanders"]
                        for p in room["players_info"]):
-                send_line(info["conn"], {"type": "ERROR",
-                                         "msg": "Каждый игрок должен выбрать 5 командиров"})
+                send_line(info["conn"], {
+                    "type": "ERROR",
+                    "msg": "Каждый игрок должен выбрать 5 командиров"
+                })
                 return
-            # Создаём игру
+
             game = Game(game_id=rid)
             p1_id, p2_id = room["members"][0], room["members"][1]
             p1_name = next(p["name"] for p in room["players_info"] if p["id"] == p1_id)
             p2_name = next(p["name"] for p in room["players_info"] if p["id"] == p2_id)
             game.add_player(p1_id, p1_name)
             game.add_player(p2_id, p2_name)
+
             p1_cmds = [CommanderType[n] for n in room["players_info"][0]["commanders"]]
             p2_cmds = [CommanderType[n] for n in room["players_info"][1]["commanders"]]
+
             GameEngine.setup_game(game, p1_id, p2_id, p1_cmds, p2_cmds)
+
+            # Отладка: выведем имена всех территорий
+            all_names = []
+            for pl in game.players.values():
+                all_names.extend(pl.territories.keys())
+            logging.info(f"NAMES ({len(all_names)}): {sorted(all_names)}")
+
             room["game"] = game
             room["started"] = True
         broadcast_room(rid)
 
     elif t == "PLAN":
-        # Клиент присылает план: {moves: {cmd: terr}, recruits: {key: amount}}
         if not room or not room["game"]:
             return
         game = room["game"]
@@ -238,10 +251,8 @@ def process_msg(pid, msg):
             p = game.get_player(pid)
             if not p:
                 return
-            moves = msg.get("moves", {})
-            recruits = msg.get("recruits", {})
-            p.planned_moves = dict(moves)
-            p.planned_recruits = dict(recruits)
+            p.planned_moves = dict(msg.get("moves", {}))
+            p.planned_recruits = dict(msg.get("recruits", {}))
             connections[pid]["plan_done"] = False
         broadcast_room(rid)
 
@@ -251,15 +262,12 @@ def process_msg(pid, msg):
         game = room["game"]
         with lock:
             connections[pid]["plan_done"] = True
-            # Проверяем, все ли сдали план
             members = room["members"]
             all_done = all(connections.get(m, {}).get("plan_done") for m in members)
             if all_done:
                 for m in members:
                     connections[m]["plan_done"] = False
-                # Разрешаем ход
                 result = GameEngine.end_planning_and_resolve(game)
-                # Отправляем результат
                 if result.get("finished"):
                     winner = result["winner"]
                     for m in members:
@@ -287,12 +295,13 @@ def process_msg(pid, msg):
         with lock:
             for m in room["members"]:
                 send_line(connections[m]["conn"], {
-                    "type": "GAME_OVER", "winner": winner, "reason": "Сдача"
+                    "type": "GAME_OVER",
+                    "winner": winner,
+                    "reason": "Сдача",
                 })
         broadcast_room(rid)
 
     elif t == "MOVE":
-        # Мгновенное обновление не требуется; оставлено для совместимости
         pass
 
 
@@ -315,10 +324,8 @@ def leave_room(pid):
         if not room["members"]:
             rooms.pop(rid, None)
             return
-        # если ушёл хост — назначаем нового
         if room["host_id"] == pid:
             room["host_id"] = room["members"][0]
-        # если игра шла и кто-то вышел — победа оставшемуся
         if room.get("game") and room["game"].phase != GamePhase.FINISHED:
             game = room["game"]
             winner = game.get_opponent_id(pid)
@@ -345,9 +352,6 @@ def disconnect(pid):
         leave_room(pid)
 
 
-# ----------------------------------------------------------------------
-#  ПОТОК КЛИЕНТА
-# ----------------------------------------------------------------------
 def handle_client(conn, addr, pid):
     buf = b""
     try:
@@ -371,9 +375,6 @@ def handle_client(conn, addr, pid):
         disconnect(pid)
 
 
-# ----------------------------------------------------------------------
-#  ФОНОВАЯ РАССЫЛКА
-# ----------------------------------------------------------------------
 def broadcaster():
     while True:
         time.sleep(0.05)
@@ -383,9 +384,6 @@ def broadcaster():
             broadcast_room(rid)
 
 
-# ----------------------------------------------------------------------
-#  MAIN
-# ----------------------------------------------------------------------
 def main():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -407,7 +405,9 @@ def main():
             }
         send_line(conn, {"type": "WELCOME", "id": pid})
         logging.info(f"+ {pid} from {addr}")
-        threading.Thread(target=handle_client, args=(conn, addr, pid), daemon=True).start()
+        threading.Thread(
+            target=handle_client, args=(conn, addr, pid), daemon=True
+        ).start()
 
 
 if __name__ == "__main__":

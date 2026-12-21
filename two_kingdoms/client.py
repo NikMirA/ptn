@@ -1,17 +1,16 @@
 """
 client.py — PyGame-клиент «Два Королевства» (LAN-версия)
-С зумом/драгом карты, точными кликами, полноценным планированием.
+Исправленная отрисовка объектов, зум/драг карты, надёжные клики.
 """
 
 import socket
 import threading
 import json
 import sys
-import math
 import pygame
 
 # ==== НАСТРОЙКИ ====
-SERVER_IP = "127.0.0.1"   # на ПК-2 поменять 192.168.1.160
+SERVER_IP = "127.0.0.1"   # на ПК-2 поменять на IP ПК-1
 PORT = 5555
 # ===================
 
@@ -52,7 +51,7 @@ CMD_CARD_W, CMD_CARD_H = 250, 70
 CMD_COLS = 4
 CMD_ROWS_VISIBLE = 5
 
-# --- Карта: координаты в мировых единицах ---
+# --- Карта ---
 MAP_POS = {
     "Столица_1":   (150, 430),
     "Крепость1_1": (270, 230),
@@ -77,9 +76,9 @@ MAP_POS = {
 RADIUS_UNIT = 22
 
 # Камера
-cam_x, cam_y = 0.0, 0.0   # сдвиг мира в экранных пикселях
+cam_x, cam_y = 0.0, 0.0
 cam_zoom = 1.0
-MIN_ZOOM, MAX_ZOOM = 0.5, 2.0
+MIN_ZOOM, MAX_ZOOM = 0.4, 2.2
 dragging = False
 drag_start = (0, 0)
 drag_cam_start = (0.0, 0.0)
@@ -93,6 +92,7 @@ ui_hits = []
 pending_clicks = []
 chat_log = []
 waiting_opponent = False
+terr_debug_printed = False
 
 
 # ----------------------------------------------------------------------
@@ -117,7 +117,7 @@ def push_chat(text):
 
 
 def recv_loop():
-    global my_id, room_list, lobby_state, game_state, scene, game_over_info, waiting_opponent
+    global my_id, room_list, lobby_state, game_state, scene, game_over_info, waiting_opponent, terr_debug_printed
     buf = b""
     while running:
         try:
@@ -151,6 +151,10 @@ def recv_loop():
                         scene = "lobby"
             elif t == "STATE":
                 game_state = msg
+                if not terr_debug_printed and msg.get("territories"):
+                    names = [tt["name"] for tt in msg["territories"]]
+                    print("[CLIENT] TERR NAMES:", names[:5], "... total:", len(names))
+                    terr_debug_printed = True
                 if msg["phase"] in ("PLANNING", "RESOLUTION", "INCOME", "FINISHED"):
                     if scene != "game":
                         scene = "game"
@@ -159,7 +163,7 @@ def recv_loop():
                         planned_recruits.clear()
             elif t == "ROUND_RESULT":
                 waiting_opponent = False
-                push_chat(f"Раунд {msg.get('round')} завершён. Доход: {msg.get('incomes')}")
+                push_chat(f"Раунд {msg.get('round')} завершён.")
                 for b in msg.get("bonus_msgs", []):
                     push_chat(b)
                 planned_moves.clear()
@@ -183,7 +187,7 @@ def screen_to_world(sx, sy):
 
 
 # ----------------------------------------------------------------------
-#  UI
+#  УТИЛИТЫ UI
 # ----------------------------------------------------------------------
 def draw_button(rect, text, base=(50, 90, 140), hover=(70, 130, 180),
                 text_color=(255, 255, 255), f=None, disabled=False,
@@ -221,6 +225,25 @@ def wrap_text(text, f, max_w):
     if cur:
         lines.append(cur)
     return lines
+
+
+# ----------------------------------------------------------------------
+#  ПОИСК ИМЕНИ ТЕРРИТОРИИ
+# ----------------------------------------------------------------------
+def resolve_territory_name(name: str, t: dict, terr_by_name: dict):
+    """Вернуть ключ MAP_POS для территории или None."""
+    if name in MAP_POS:
+        return name
+    owner = t.get("owner_id")
+    if owner is not None:
+        cand = f"{name}_{owner}"
+        if cand in MAP_POS:
+            return cand
+    for suffix in ("_1", "_2"):
+        cand = f"{name}{suffix}"
+        if cand in MAP_POS:
+            return cand
+    return None
 
 
 # ----------------------------------------------------------------------
@@ -318,10 +341,11 @@ def draw_pick_commanders():
 def draw_game():
     if not game_state:
         return
+
     terr_by_name = {t["name"]: t for t in game_state.get("territories", [])}
     me = next((p for p in game_state["players"] if p["id"] == my_id), None)
 
-    # --- Связи в мировых координатах ---
+    # --- Связи ---
     for name, neighbors in game_state.get("connections", {}).items():
         if name not in MAP_POS:
             continue
@@ -337,9 +361,10 @@ def draw_game():
 
     # --- Объекты ---
     for name, t in terr_by_name.items():
-        if name not in MAP_POS:
+        key = resolve_territory_name(name, t, terr_by_name)
+        if key is None:
             continue
-        wx, wy = MAP_POS[name]
+        wx, wy = MAP_POS[key]
         sx, sy = world_to_screen(wx, wy)
         ttype = TerrainType(t["type"])
         r = int(ttype.radius_units * RADIUS_UNIT * cam_zoom)
@@ -350,17 +375,20 @@ def draw_game():
             color = (120, 120, 120)
         else:
             color = (40, 60, 200)
-        if name == selected_territory:
+        if name == selected_territory or key == selected_territory:
             pygame.draw.circle(screen, (255, 255, 0), (sx, sy), r + 5, 3)
-        # подсветка соседей для перемещения выбранного командира
+
+        # подсветка соседей выбранного командира
         if selected_commander and me:
             cmd = next((c for c in me["commanders"] if c["name"] == selected_commander), None)
             if cmd and cmd["location"] in MAP_POS:
-                if name in game_state.get("connections", {}).get(cmd["location"], []):
+                src_key = cmd["location"]
+                if key in game_state.get("connections", {}).get(src_key, []):
                     pygame.draw.circle(screen, (100, 220, 255), (sx, sy), r + 8, 2)
+
         pygame.draw.circle(screen, color, (sx, sy), r)
         pygame.draw.circle(screen, (255, 255, 255), (sx, sy), r, 2)
-        label = name.split("_")[0]
+        label = key.split("_")[0]
         draw_text(label, (sx - 30, sy - r - 20), (255, 255, 255), font_sm)
         if t["soldiers"] > 0:
             draw_text(str(t["soldiers"]), (sx - 10, sy - 10), (255, 255, 255), font_md)
@@ -490,7 +518,7 @@ def draw_game_over():
 
 
 # ----------------------------------------------------------------------
-#  ОБРАБОТКА ДЕЙСТВИЙ
+#  ДЕЙСТВИЯ
 # ----------------------------------------------------------------------
 def handle_action(action, payload):
     global scene, lobby_state, game_state, game_over_info
@@ -609,17 +637,13 @@ while running:
         elif e.type == pygame.MOUSEBUTTONDOWN:
             if e.button == 1:
                 pending_clicks.append(e.pos)
-            elif e.button == 2:  # средняя кнопка — начать драг
+            elif e.button in (2, 3):
                 dragging = True
                 drag_start = e.pos
                 drag_cam_start = (cam_x, cam_y)
-            elif e.button == 3:  # правая кнопка — тоже драг
-                dragging = True
-                drag_start = e.pos
-                drag_cam_start = (cam_x, cam_y)
-            elif e.button == 4:  # колесо вверх
+            elif e.button == 4:
                 cam_zoom = min(MAX_ZOOM, cam_zoom * 1.1)
-            elif e.button == 5:  # колесо вниз
+            elif e.button == 5:
                 cam_zoom = max(MIN_ZOOM, cam_zoom / 1.1)
 
         elif e.type == pygame.MOUSEBUTTONUP:
@@ -650,7 +674,7 @@ while running:
 
     pygame.display.flip()
 
-    # ====== ОБРАБОТКА КЛИКОВ ======
+    # ====== КЛИКИ ======
     for pos in pending_clicks:
         mx, my = pos
         hit = None
@@ -669,17 +693,17 @@ while running:
             elif pygame.Rect(W // 2 - 160, 310, 320, 40).collidepoint(mx, my):
                 input_active = "room_name"
         elif scene == "game" and game_state and game_state.get("phase") == "PLANNING":
-            # клик по объекту карты с учётом камеры
             wx, wy = screen_to_world(mx, my)
             clicked_name = None
-            for name, (tx, ty) in MAP_POS.items():
-                t = next((tt for tt in game_state.get("territories", [])
-                          if tt["name"] == name), None)
-                if not t:
+            terr_by_name = {t["name"]: t for t in game_state.get("territories", [])}
+            for name, t in terr_by_name.items():
+                key = resolve_territory_name(name, t, terr_by_name)
+                if key is None:
                     continue
+                tx, ty = MAP_POS[key]
                 r_world = TerrainType(t["type"]).radius_units * RADIUS_UNIT
                 if (wx - tx) ** 2 + (wy - ty) ** 2 <= r_world ** 2:
-                    clicked_name = name
+                    clicked_name = key
                     break
             if clicked_name:
                 if selected_commander:
@@ -695,5 +719,5 @@ try:
     sock.close()
 except OSError:
     pass
-pygame.init()
+pygame.quit()
 sys.exit()

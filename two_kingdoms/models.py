@@ -1,5 +1,7 @@
 """
 models.py — Модели данных «Два Королевства» (PyGame LAN-версия)
+Имена территорий строго соответствуют MAP_POS в client.py:
+  Столица_1, Крепость1_1, ..., Деревня3_2
 """
 
 from dataclasses import dataclass, field
@@ -35,7 +37,6 @@ class Territory:
     garrison: List['Commander'] = field(default_factory=list)
     point_value: int = 0
     base_income: int = 0
-    # Координаты для отрисовки на карте (заполняются клиентом/сервером)
     pos_x: float = 0.0
     pos_y: float = 0.0
 
@@ -76,7 +77,6 @@ class Commander:
     wins: int = 0
     battles_participated: int = 0
 
-    # Оставлено для совместимости (патруль отключён)
     is_patrolling: bool = False
     patrol_type: Optional[TerrainType] = None
     patrol_original_location: Optional[str] = None
@@ -105,7 +105,8 @@ class Commander:
     def stats(self) -> CommanderStats:
         return COMMANDERS[self.commander_type]
 
-    def get_power_multiplier(self, is_attacker: bool, terrain_type: Optional[TerrainType] = None) -> float:
+    def get_power_multiplier(self, is_attacker: bool,
+                             terrain_type: Optional[TerrainType] = None) -> float:
         m = 1.0
         if is_attacker:
             m *= self.stats.attack_modifier
@@ -121,21 +122,17 @@ class Commander:
                 m *= BATTLE_CONFIG["city_defense_bonus"]
             elif terrain_type == TerrainType.VILLAGE:
                 m *= BATTLE_CONFIG["village_defense_bonus"]
-        if self.is_patrolling:
-            # отключено, но оставим множитель 1.0
-            pass
         return m
 
-    def calculate_power(self, is_attacker: bool, terrain_type: Optional[TerrainType] = None) -> int:
+    def calculate_power(self, is_attacker: bool,
+                        terrain_type: Optional[TerrainType] = None) -> int:
         if self.soldiers == 0:
             return 0
         power = self.soldiers * self.get_power_multiplier(is_attacker, terrain_type)
-        # Эрен — трансформация раз за бой
         if (self.commander_type == CommanderType.EREN and is_attacker
                 and not self.special_ability_used and self.soldiers >= 10):
             power *= self.stats.ability_params.get("bonus", 2.0)
             self.special_ability_used = True
-        # ±20% рандом
         power *= 1 + random.uniform(-0.20, 0.20)
         return max(0, int(power))
 
@@ -209,7 +206,6 @@ class Player:
     is_ready: bool = False
     patrols_used: int = 0
     actions: Dict[str, Dict] = field(default_factory=dict)
-    # Планы хода: {commander_name: target_territory} и покупки {territory: amount}
     planned_moves: Dict[str, str] = field(default_factory=dict)
     planned_recruits: Dict[str, int] = field(default_factory=dict)
 
@@ -291,8 +287,6 @@ class Game:
             return False
         if to_location not in self.get_connected_territories(from_location):
             return False
-
-        # Нельзя входить в свою же локацию
         if from_location == to_location:
             return False
 
@@ -306,23 +300,26 @@ class Game:
         if is_enemy:
             if not can_attack_by_type(from_t.terrain_type, to_t.terrain_type):
                 return False
-            # На вражескую крепость/столицу — только из захваченного вражеского города
             if to_t.terrain_type in (TerrainType.FORTRESS, TerrainType.CAPITAL):
                 if from_t.terrain_type != TerrainType.CITY:
                     return False
-                # город должен быть вражеским (захваченным)
                 if from_t.owner_id == commander.player_id:
                     return False
             return True
         return False
 
     def initialize_territories(self, player_id: int, names: Optional[Dict[str, str]] = None):
-        """Создать 9 территорий игрока с новыми названиями и очками."""
+        """
+        Создаём 9 территорий игрока.
+        Имена строго: Столица_1, Крепость1_1, ..., Деревня3_2
+        """
         p = self.get_player(player_id)
         if not p:
             return
+
         suffix = f"_{player_id}"
-        # Имена можно передать, но по умолчанию — стандартные с суффиксом
+
+        # (базовое имя, тип)
         specs = [
             ("Столица", TerrainType.CAPITAL),
             ("Крепость1", TerrainType.FORTRESS),
@@ -334,22 +331,31 @@ class Game:
             ("Деревня2", TerrainType.VILLAGE),
             ("Деревня3", TerrainType.VILLAGE),
         ]
+
         for base, ttype in specs:
             tname = f"{base}{suffix}"
             t = Territory(name=tname, terrain_type=ttype, owner_id=player_id)
             p.territories[tname] = t
+
         p.total_points = sum(t.point_value for t in p.territories.values())
 
     def initialize_commanders(self, player_id: int, selected_types: List[CommanderType]):
         p = self.get_player(player_id)
         if not p:
             return
-        capital = next((t for t in p.territories.values() if t.terrain_type == TerrainType.CAPITAL), None)
+        capital = next(
+            (t for t in p.territories.values() if t.terrain_type == TerrainType.CAPITAL),
+            None
+        )
         if not capital:
             return
         for ct in selected_types[:GAME_CONFIG["max_commanders"]]:
-            c = Commander(commander_type=ct, player_id=player_id,
-                          location=capital.name, soldiers=10)
+            c = Commander(
+                commander_type=ct,
+                player_id=player_id,
+                location=capital.name,
+                soldiers=10
+            )
             if ct == CommanderType.CHEBURASHKA:
                 c.veteran_battles_left = 3
             if ct == CommanderType.NIKITUMBA:

@@ -129,7 +129,14 @@ def recv_loop():
                 room_list = msg["rooms"]
             elif t == "LOBBY":
                 lobby_state = msg
-                scene = "lobby"
+                # переходим в лобби только если мы реально в комнате
+                # и не находимся в выборе командиров
+                in_room = any(p["id"] == my_id for p in msg.get("players", []))
+                if in_room:
+                    if scene in ("menu", "rooms"):
+                        scene = "lobby"
+                    elif scene not in ("pick_commanders", "lobby"):
+                        scene = "lobby"
             elif t == "STATE":
                 game_state = msg
                 if msg["phase"] in ("PLANNING", "RESOLUTION", "INCOME", "FINISHED"):

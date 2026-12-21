@@ -1,7 +1,6 @@
 """
 models.py — Модели данных «Два Королевства» (PyGame LAN-версия)
-Имена территорий строго соответствуют MAP_POS в client.py:
-  Столица_1, Крепость1_1, ..., Деревня3_2
+Базовые параметры: 1 ур. старт, 50 солдат, макс 10 ур. (+5%/ур), шанс смерти 40%.
 """
 
 from dataclasses import dataclass, field
@@ -39,6 +38,7 @@ class Territory:
     base_income: int = 0
     pos_x: float = 0.0
     pos_y: float = 0.0
+    has_trap: bool = False           # для ловушек Валира
 
     def __post_init__(self):
         if self.point_value == 0:
@@ -70,27 +70,34 @@ class Territory:
 class Commander:
     commander_type: CommanderType
     player_id: int
-    soldiers: int = 0
+    soldiers: int = GAME_CONFIG["start_soldiers"]
     location: Optional[str] = None
-    level: int = 1
+    level: int = GAME_CONFIG["start_level"]
     experience: int = 0
     wins: int = 0
     battles_participated: int = 0
 
+    # Личные счётчики способностей
+    resurrect_uses_left: int = 2             # Терминатор
+    deny_capture_uses_left: int = 2          # Одетта
+    steal_uses_left: int = 3                 # Итачи
+    trap_count: int = 2                      # Валир (сколько ловушек осталось поставить)
+    level5_reward_claimed: bool = False      # Дарт Вейпер / Син Дзин Пинь
+    escaped: bool = False                    # Нана
+
+    # Совместимость со старыми полями
     is_patrolling: bool = False
     patrol_type: Optional[TerrainType] = None
     patrol_original_location: Optional[str] = None
-
     special_ability_used: bool = False
     ability_cooldown: int = 0
     max_ability_cooldown: int = 0
-
     pre_battle_soldiers: int = 0
     booby_trap_target: Optional[str] = None
     mind_control_used: List[str] = field(default_factory=list)
     veteran_battles_left: int = 3
     random_capture_used: int = 0
-    random_capture_max: int = 2
+    random_capture_max: int = 3
     spider_sense_active: bool = False
 
     @property
@@ -105,14 +112,63 @@ class Commander:
     def stats(self) -> CommanderStats:
         return COMMANDERS[self.commander_type]
 
+    def get_max_level(self) -> int:
+        # Армин — максимум 15
+        if self.commander_type == CommanderType.ARMIN:
+            return 15
+        return GAME_CONFIG["max_level"]
+
+    def get_experience_required(self) -> int:
+        return 10 * (self.level ** 2)
+
+    def gain_experience(self, multiplier: float = 1.0):
+        exp = int(10 * multiplier)
+        if self.commander_type == CommanderType.DART_VEYPER:
+            exp = int(exp * 2.0)
+        self.experience += exp
+        req = self.get_experience_required()
+        while self.experience >= req and self.level < self.get_max_level():
+            self.level += 1
+            self.experience -= req
+            req = self.get_experience_required()
+            self._on_level_up()
+
+    def _on_level_up(self):
+        """Обработка наград за достижение уровней."""
+        if self.level == 5 and not self.level5_reward_claimed:
+            if self.commander_type == CommanderType.DART_VEYPER:
+                self.soldiers += 300
+                self.level5_reward_claimed = True
+                logger.info(f"Дарт Вейпер достиг 5 ур. и получил +300 солдат!")
+            if self.commander_type == CommanderType.SIN_DZIN_PIN:
+                # награда обрабатывается на уровне движка (нужен доступ к Game)
+                self.level5_reward_claimed = True
+
     def get_power_multiplier(self, is_attacker: bool,
                              terrain_type: Optional[TerrainType] = None) -> float:
         m = 1.0
+        # Базовые модификаторы атаки/защиты
         if is_attacker:
             m *= self.stats.attack_modifier
         else:
             m *= self.stats.defense_modifier
-        m *= (1 + (self.level - 1) * 0.05)
+
+        # Уровень: +5% за каждый уровень (до +45% на 10 ур.)
+        m *= (1 + (self.level - 1) * GAME_CONFIG["level_bonus_per_lvl"])
+
+        # Леви — +35% навсегда
+        if self.commander_type == CommanderType.LEVI:
+            m *= 1.35
+
+        # Анни — +50% при обороне
+        if self.commander_type == CommanderType.ANNI and not is_attacker:
+            m *= 1.50
+
+        # Госсен — +60% на деревнях
+        if self.commander_type == CommanderType.GOSSEN and terrain_type == TerrainType.VILLAGE:
+            m *= 1.60
+
+        # Бонусы территорий
         if terrain_type:
             if terrain_type == TerrainType.CAPITAL:
                 m *= BATTLE_CONFIG["capital_defense_bonus"]
@@ -129,52 +185,23 @@ class Commander:
         if self.soldiers == 0:
             return 0
         power = self.soldiers * self.get_power_multiplier(is_attacker, terrain_type)
-        if (self.commander_type == CommanderType.EREN and is_attacker
-                and not self.special_ability_used and self.soldiers >= 10):
-            power *= self.stats.ability_params.get("bonus", 2.0)
-            self.special_ability_used = True
-        power *= 1 + random.uniform(-0.20, 0.20)
+        power *= 1 + random.uniform(
+            GAME_CONFIG["battle_random_min"],
+            GAME_CONFIG["battle_random_max"]
+        )
         return max(0, int(power))
 
     def add_win(self):
         self.wins += 1
         self.gain_experience()
 
-    def gain_experience(self, multiplier: float = 1.0):
-        exp = int(10 * multiplier)
-        if self.commander_type == CommanderType.DART_VEYPER:
-            exp = int(exp * self.stats.ability_params.get("multiplier", 2.0))
-        self.experience += exp
-        req = self.get_experience_required()
-        while self.experience >= req and self.level < self.get_max_level():
-            self.level += 1
-            self.experience -= req
-            req = self.get_experience_required()
-
-    def get_experience_required(self) -> int:
-        return 10 * (self.level ** 2)
-
-    def get_max_level(self) -> int:
-        return 10
-
     def apply_round_bonus(self) -> int:
+        # Никитумба — +6 каждый раунд
         if self.commander_type == CommanderType.NIKITUMBA and self.soldiers > 0:
-            b = self.stats.ability_params.get("soldiers_per_round", 5)
+            b = COMMANDERS[CommanderType.NIKITUMBA].ability_params.get("soldiers_per_round", 6)
             self.soldiers += b
             return b
         return 0
-
-    def can_resurrect(self, dead: 'Commander') -> bool:
-        return (self.commander_type == CommanderType.TERMINATOR
-                and self.soldiers > 0 and not self.special_ability_used)
-
-    def resurrect_commander(self, dead: 'Commander') -> bool:
-        if not self.can_resurrect(dead):
-            return False
-        dead.soldiers = 1
-        self.special_ability_used = True
-        self.soldiers = int(self.soldiers * 0.5)
-        return True
 
     def reset_special_abilities(self):
         self.special_ability_used = False
@@ -191,6 +218,10 @@ class Commander:
             "experience": self.experience,
             "wins": self.wins,
             "battles_participated": self.battles_participated,
+            "resurrect_uses_left": self.resurrect_uses_left,
+            "deny_capture_uses_left": self.deny_capture_uses_left,
+            "steal_uses_left": self.steal_uses_left,
+            "trap_count": self.trap_count,
         }
 
 
@@ -208,6 +239,7 @@ class Player:
     actions: Dict[str, Dict] = field(default_factory=dict)
     planned_moves: Dict[str, str] = field(default_factory=dict)
     planned_recruits: Dict[str, int] = field(default_factory=dict)
+    global_used: Dict[str, int] = field(default_factory=dict)
 
     @property
     def alive_commanders(self) -> List[Commander]:
@@ -309,17 +341,10 @@ class Game:
         return False
 
     def initialize_territories(self, player_id: int, names: Optional[Dict[str, str]] = None):
-        """
-        Создаём 9 территорий игрока.
-        Имена строго: Столица_1, Крепость1_1, ..., Деревня3_2
-        """
         p = self.get_player(player_id)
         if not p:
             return
-
         suffix = f"_{player_id}"
-
-        # (базовое имя, тип)
         specs = [
             ("Столица", TerrainType.CAPITAL),
             ("Крепость1", TerrainType.FORTRESS),
@@ -331,12 +356,10 @@ class Game:
             ("Деревня2", TerrainType.VILLAGE),
             ("Деревня3", TerrainType.VILLAGE),
         ]
-
         for base, ttype in specs:
             tname = f"{base}{suffix}"
             t = Territory(name=tname, terrain_type=ttype, owner_id=player_id)
             p.territories[tname] = t
-
         p.total_points = sum(t.point_value for t in p.territories.values())
 
     def initialize_commanders(self, player_id: int, selected_types: List[CommanderType]):
@@ -349,19 +372,39 @@ class Game:
         )
         if not capital:
             return
+
+        # 1) Сначала создаём всех с базовыми параметрами
         for ct in selected_types[:GAME_CONFIG["max_commanders"]]:
             c = Commander(
                 commander_type=ct,
                 player_id=player_id,
                 location=capital.name,
-                soldiers=10
+                soldiers=GAME_CONFIG["start_soldiers"],   # 50
+                level=GAME_CONFIG["start_level"]          # 1
             )
-            if ct == CommanderType.CHEBURASHKA:
-                c.veteran_battles_left = 3
-            if ct == CommanderType.NIKITUMBA:
-                c.soldiers += 10
             p.commanders[c.name] = c
             capital.garrison.append(c)
+
+        # 2) Применяем пассивные стартовые бонусы
+        # Армин — 4 уровень
+        armin = p.commanders.get("Армин")
+        if armin:
+            armin.level = 4
+
+        # Саша — всем союзным командирам +2 уровня
+        if p.commanders.get("Саша"):
+            for c in p.commanders.values():
+                c.level = min(c.level + 2, c.get_max_level())
+
+        # Валир — 2 скрытые ловушки на 2 случайных союзных объекта
+        valir = p.commanders.get("Валир")
+        if valir:
+            candidates = [t for t in p.territories.values()]
+            random.shuffle(candidates)
+            for t in candidates[:2]:
+                t.has_trap = True
+            valir.trap_count = 0
+            logger.info(f"Валир установил скрытые ловушки (2 шт.)")
 
     def to_dict(self) -> Dict:
         return {

@@ -845,4 +845,4 @@ try:
 except OSError:
     pass
 pygame.quit()
-sys.exit()
+sys.exit() #2

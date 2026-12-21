@@ -360,43 +360,49 @@ def draw_game():
                 pygame.draw.line(screen, (0, 120, 120), (sx1, sy1), (sx2, sy2), 2)
 
     # --- Объекты ---
-    for name, t in terr_by_name.items():
-        key = resolve_territory_name(name, t, terr_by_name)
-        if key is None:
-            continue
-        wx, wy = MAP_POS[key]
-        sx, sy = world_to_screen(wx, wy)
-        ttype = TerrainType(t["type"])
-        r = int(ttype.radius_units * RADIUS_UNIT * cam_zoom)
-        owner = t["owner_id"]
-        if owner == my_id:
-            color = (200, 40, 40)
-        elif owner is None:
-            color = (120, 120, 120)
-        else:
-            color = (40, 60, 200)
-        if name == selected_territory or key == selected_territory:
-            pygame.draw.circle(screen, (255, 255, 0), (sx, sy), r + 5, 3)
+    for idx, (name, t) in enumerate(terr_by_name.items()):
+        try:
+            key = resolve_territory_name(name, t, terr_by_name)
+            if key is None:
+                # fallback: если имя не совпало — рисуем по сетке
+                print(f"[WARN] TERR not in MAP_POS: '{name}', owner={t.get('owner_id')}, type={t.get('type')}")
+                continue
+            wx, wy = MAP_POS[key]
+            sx, sy = world_to_screen(wx, wy)
+            ttype_str = str(t["type"]).lower()
+            try:
+                ttype = TerrainType(ttype_str)
+            except Exception:
+                ttype = TerrainType.VILLAGE
+            r = max(12, int(ttype.radius_units * RADIUS_UNIT * cam_zoom))
+            owner = t["owner_id"]
+            if owner == my_id:
+                color = (220, 40, 40)
+            elif owner is None:
+                color = (140, 140, 140)
+            else:
+                color = (40, 70, 220)
 
-        # подсветка соседей выбранного командира
-        if selected_commander and me:
-            cmd = next((c for c in me["commanders"] if c["name"] == selected_commander), None)
-            if cmd and cmd["location"] in MAP_POS:
-                src_key = cmd["location"]
-                if key in game_state.get("connections", {}).get(src_key, []):
-                    pygame.draw.circle(screen, (100, 220, 255), (sx, sy), r + 8, 2)
+            if key == selected_territory:
+                pygame.draw.circle(screen, (255, 255, 0), (sx, sy), r + 5, 3)
 
-        pygame.draw.circle(screen, color, (sx, sy), r)
-        pygame.draw.circle(screen, (255, 255, 255), (sx, sy), r, 2)
-        label = key.split("_")[0]
-        draw_text(label, (sx - 30, sy - r - 20), (255, 255, 255), font_sm)
-        if t["soldiers"] > 0:
-            draw_text(str(t["soldiers"]), (sx - 10, sy - 10), (255, 255, 255), font_md)
-        for i, c in enumerate(t.get("garrison", [])):
-            draw_text(f"{c['name']} ({c['soldiers']})",
-                      (sx - 60, sy + r + 4 + i * 16), (255, 255, 200), font_sm)
+            if selected_commander and me:
+                cmd = next((c for c in me["commanders"] if c["name"] == selected_commander), None)
+                if cmd and cmd["location"] in MAP_POS:
+                    if key in game_state.get("connections", {}).get(cmd["location"], []):
+                        pygame.draw.circle(screen, (100, 220, 255), (sx, sy), r + 8, 2)
 
-    # --- Предпросмотр перемещений ---
+            pygame.draw.circle(screen, color, (sx, sy), r)
+            pygame.draw.circle(screen, (255, 255, 255), (sx, sy), r, 2)
+            label = key.split("_")[0]
+            draw_text(label, (sx - 30, sy - r - 20), (255, 255, 255), font_sm)
+            if t.get("soldiers", 0) > 0:
+                draw_text(str(t["soldiers"]), (sx - 10, sy - 10), (255, 255, 255), font_md)
+            for i, c in enumerate(t.get("garrison", [])):
+                draw_text(f"{c['name']} ({c['soldiers']})",
+                          (sx - 60, sy + r + 4 + i * 16), (255, 255, 200), font_sm)
+        except Exception as ex:
+            print(f"[ERROR] draw territory {name}: {ex}")
     if me:
         for cname, target in planned_moves.items():
             cmd = next((c for c in me["commanders"] if c["name"] == cname), None)

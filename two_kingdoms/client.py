@@ -228,16 +228,36 @@ def wrap_text(text, f, max_w):
     return lines
 
 
-def resolve_territory_name(name: str, t: dict):
+def resolve_territory_name(name: str, t: dict, my_id: str = None):
+    """
+    Сопоставляет имя территории с ключом MAP_POS.
+    Сервер может присылать суффикс в виде ID игрока (_08acb558),
+    поэтому отрезаем всё после '_' и определяем сторону:
+      - если владелец == my_id → суффикс '_1' (наша сторона)
+      - иначе → '_2' (сторона противника)
+    """
     if name in MAP_POS:
         return name
+
+    base = name.split("_")[0]
+
     owner = t.get("owner_id")
-    if owner is not None:
-        cand = f"{name}_{owner}"
+    # 1) Пытаемся по owner_id как стороне (1/2)
+    if owner in (1, 2):
+        cand = f"{base}_{owner}"
         if cand in MAP_POS:
             return cand
+
+    # 2) По my_id: если это наш объект — сторона 1, иначе 2
+    if my_id is not None:
+        side = "1" if owner == my_id else "2"
+        cand = f"{base}_{side}"
+        if cand in MAP_POS:
+            return cand
+
+    # 3) Фолбэк — просто _1 / _2
     for suffix in ("_1", "_2"):
-        cand = f"{name}{suffix}"
+        cand = f"{base}{suffix}"
         if cand in MAP_POS:
             return cand
     return None
@@ -400,7 +420,7 @@ def draw_game():
     # --- Объекты ---
     for name, t in terr_by_name.items():
         try:
-            key = resolve_territory_name(name, t)
+            key = resolve_territory_name(name, t, my_id)
             if key is None:
                 print(f"[WARN] TERR not in MAP_POS: '{name}', owner={t.get('owner_id')}, type={t.get('type')}")
                 continue
@@ -758,7 +778,7 @@ while running:
             clicked_name = None
             terr_by_name = {t["name"]: t for t in game_state.get("territories", [])}
             for name, t in terr_by_name.items():
-                key = resolve_territory_name(name, t)
+                key = resolve_territory_name(name, t, my_id)
                 if key is None:
                     continue
                 tx, ty = MAP_POS[key]
